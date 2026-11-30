@@ -211,6 +211,10 @@ async function applyPaneHooks(): Promise<void> {
     ]);
   }
 
+  // tmux 3.0a lists every hook name in its table whether or not a command is
+  // attached, and `set-hook -gu` cannot remove that, so an unused pane-exited
+  // entry there is a listing artefact, not a stray rule.
+
   // Dashboard pane: respawn it, so a dashboard crash cannot kill the session.
   const dashboard = and(
     g,

@@ -121,10 +121,13 @@ async function applySessionOptions(): Promise<void> {
   await set([cfg.opt.marker, MARKER_VALUE]);
   await set(["mouse", "on"]);
   await set(["history-limit", String(cfg.historyLimit)]);
-  await set([
-    "remain-on-exit-format",
-    "#[fg=colour203,bold] ✗ exited #{pane_dead_status} #[default]#[fg=colour245] scroll up for the error · Ctrl-b & to close this tab#[default]",
-  ]);
+  // tmux 3.3+ only; 3.2a has no such option and would reject it.
+  if (optionSupported("remain-on-exit-format")) {
+    await set([
+      "remain-on-exit-format",
+      "#[fg=colour203,bold] ✗ exited #{pane_dead_status} #[default]#[fg=colour245] scroll up for the error · Ctrl-b & to close this tab#[default]",
+    ]);
+  }
   await set(["base-index", "0"]);
   await set(["pane-base-index", "0"]);
   await set(["renumber-windows", "on"]);
@@ -218,6 +221,7 @@ async function applyPaneHooks(): Promise<void> {
  */
 export async function healSession(): Promise<void> {
   if (!(await sessionExists())) return;
+  await loadOptionCache();
   await applySessionOptions();
   for (const tab of await listTabs()) {
     if (tab.windowIndex === 0) continue;
@@ -253,6 +257,7 @@ export async function ensureSession(): Promise<void> {
       await healSession();
       return;
     }
+    await loadOptionCache();
     const dashCmd = dashboardCommand();
     await tmux([
       "new-session",
@@ -449,7 +454,32 @@ async function tagPaneRoles(windowId: string): Promise<void> {
  * user's global allow-passthrough is left alone.
  */
 async function denyPassthrough(paneId: string): Promise<void> {
+  if (!optionSupported("allow-passthrough")) return; // tmux >= 3.3 only
   await tmux(["set-option", "-pq", "-t", paneId, "allow-passthrough", "off"]);
+}
+
+/**
+ * Whether this tmux server knows a given option.
+ *
+ * Newer tmux options are the kind of thing that fails per-pane rather than at
+ * startup: 3.2a rejects `allow-passthrough` and `remain-on-exit-format`, and
+ * `set-option -q` hides the error so the feature silently does nothing. Asking
+ * once and caching keeps the calls honest on both old and new servers.
+ */
+let optionCache: Map<string, boolean> | null = null;
+async function loadOptionCache(): Promise<void> {
+  const r = await tmux(["show-options", "-g"]);
+  const cache = new Map<string, boolean>();
+  if (r.code === 0) {
+    for (const line of r.stdout.split("\n")) {
+      const name = line.trim().split(/\s+/)[0];
+      if (name) cache.set(name, true);
+    }
+  }
+  optionCache = cache;
+}
+function optionSupported(name: string): boolean {
+  return optionCache === null || optionCache.has(name);
 }
 
 async function focusOpencodePane(windowId: string): Promise<void> {

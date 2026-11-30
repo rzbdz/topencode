@@ -25,11 +25,18 @@ sessions, separate `@oc_*` / `@tc_*` window options, no shared state.
 ```
  topencode                         click ▸ browse/open   wheel ▸ scroll   q ▸ quit
 PROJECTS                      SESSIONS — fancy-tmux
- fancy-tmux  (1/3)          │ ＋ New session
+ ⌂ home                     │ ＋ New session
+ fancy-tmux  (1/3)          │ ▫ Blank tab in fancy-tmux (shell, no session)
  k2          (0/12)         │ ● TUI+tmux design      now
  WorkSpace   (2/5)          │ ○ refactor cli          3h
                             │ ○ fix bug #42           2d
 ```
+
+**⌂ home** is the root row, and it holds a single row of its own: **▫ Blank tab in ~**,
+a shell in your home directory with no workspace attached. Every project keeps its
+own blank row instead, so a shell lands in that project's directory. A blank tab
+is a plain shell (split 65/35 like any session tab, with no agent in it) — start the
+agent yourself if you want one, or use **＋ New session** to get a proper one.
 
 Each session tab:
 
@@ -77,6 +84,7 @@ inode, so the running process keeps working and the next pane picks up the new b
 - **Attach from outside tmux** → `tmux attach`.
 - **Attach from inside another tmux** → `switch-client` (no nested tmux trap).
 - Clicking a session in the dashboard: if it's already live, jumps to its tab; if dormant, opens a new tab and launches the agent on it.
+- **⌂ home** (top of the project column) offers one row, **▫ Blank tab in ~**: a shell tab in your home directory, no workspace, no agent. Each project's own **▫ Blank tab in <project>** does the same in that directory. Neither creates a session; start the agent in the pane yourself, or use **＋ New session**.
 
 ## Deleting sessions
 

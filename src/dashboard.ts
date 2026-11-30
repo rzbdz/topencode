@@ -256,35 +256,46 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
     };
   }
 
-  /** The left column: one row per project, plus the recycle bin when used. */
+  /**
+   * The left column: a root row, one row per project, and the recycle bin when
+   * used. The root is not a project — it stands for the home directory, and its
+   * only job is to open a shell there without dragging a workspace along.
+   */
   function leftRows(): Array<
-    { kind: "project"; p: ProjectView } | { kind: "bin" }
+    { kind: "root" } | { kind: "project"; p: ProjectView } | { kind: "bin" }
   > {
-    const list: Array<{ kind: "project"; p: ProjectView } | { kind: "bin" }> =
-      projects.map((p) => ({ kind: "project" as const, p }));
+    const list: Array<
+      { kind: "root" } | { kind: "project"; p: ProjectView } | { kind: "bin" }
+    > = [{ kind: "root" as const }];
+    for (const p of projects) list.push({ kind: "project" as const, p });
     if (bin.length > 0) list.push({ kind: "bin" as const });
     return list;
   }
 
-  /** The bin is a pseudo-project living one past the real ones. */
+  /** Row offsets one past the real projects; both come after the root row. */
   const binSelected = () =>
-    bin.length > 0 && selectedProject === projects.length;
+    bin.length > 0 && selectedProject === projects.length + 1;
+  const rootSelected = () => selectedProject === 0;
 
   function rightRows(): Array<
-    | { kind: "new" }
     | { kind: "blank" }
+    | { kind: "blankIn"; p: ProjectView }
+    | { kind: "new" }
     | { kind: "session"; s: SessionView }
     | { kind: "binned"; e: BinEntry }
   > {
     if (binSelected()) return bin.map((e) => ({ kind: "binned", e }));
-    const proj = projects[selectedProject];
+    // The root holds no sessions: a workspace-less shell is the whole point.
+    if (rootSelected()) return [{ kind: "blank" }];
+    const proj = projects[selectedProject - 1];
     if (!proj) return [];
     const list: Array<
-      | { kind: "new" }
       | { kind: "blank" }
+      | { kind: "blankIn"; p: ProjectView }
+      | { kind: "new" }
       | { kind: "session"; s: SessionView }
       | { kind: "binned"; e: BinEntry }
-    > = [{ kind: "new" }, { kind: "blank" }];
+    > = [{ kind: "new" }, { kind: "blankIn", p: proj }];
     for (const s of proj.sessions) list.push({ kind: "session", s });
     return list;
   }
@@ -337,13 +348,16 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
       lines.push(`${ESC}[1;${hintX}H${hintStyle}${hintText}${ESC}[0m`);
     }
 
-    const proj = projects[selectedProject];
+    const atRoot = rootSelected();
+    const proj = projects[selectedProject - 1];
     const leftHdr = focus === "left" ? `${ESC}[38;5;39m▸ PROJECTS` : "PROJECTS";
     const rightHdrLabel = inBin
       ? `♻ RECYCLE BIN (${bin.length})`
-      : proj
-        ? `SESSIONS — ${proj.label}`
-        : "SESSIONS";
+      : atRoot
+        ? "HOME — ~"
+        : proj
+          ? `SESSIONS — ${proj.label}`
+          : "SESSIONS";
     const rightHdr =
       focus === "right" ? `${ESC}[38;5;39m▸ ${rightHdrLabel}` : rightHdrLabel;
     lines.push(
@@ -359,8 +373,12 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
 
     const leftVisible = leftRegion.y1 - leftRegion.y0 + 1;
     const lrows = leftRows();
-    if (lrows.length === 0) {
-      lines.push(`${ESC}[${leftRegion.y0};1H${ESC}[2mNo projects${ESC}[0m`);
+    // "Nothing here" sits on rows the list does not fill, not on the root row.
+    if (projects.length === 0) {
+      const y = leftRegion.y0 + lrows.length;
+      if (y <= leftRegion.y1) {
+        lines.push(`${ESC}[${y};1H${ESC}[2mNo projects yet${ESC}[0m`);
+      }
     }
     for (let i = 0; i < leftVisible; i++) {
       const idx = i + leftScroll;
@@ -369,7 +387,10 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
       const y = leftRegion.y0 + i;
       let dot: string;
       let label: string;
-      if (row.kind === "bin") {
+      if (row.kind === "root") {
+        dot = `${ESC}[38;5;110m⌂${ESC}[0m `;
+        label = "home";
+      } else if (row.kind === "bin") {
         dot = `${ESC}[38;5;208m♻${ESC}[0m `;
         label = `recycle bin  (${bin.length})`;
       } else {
@@ -404,7 +425,9 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
         ),
       ),
     );
-    if (!proj && !inBin) {
+    // The root always has its single blank row, so this is only about the
+    // selection falling off the end after the lists shrink.
+    if (!proj && !inBin && !atRoot) {
       lines.push(
         `${ESC}[${rightRegion.y0};${rightRegion.x0}H${ESC}[2mSelect a project ←${ESC}[0m`,
       );
@@ -423,8 +446,18 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
             `${ESC}[${y};${rightRegion.x0}H${selOn}${isSel ? "" : `${ESC}[38;5;36m`}${txt}${ESC}[0m`,
           );
         } else if (row.kind === "blank") {
+          // One click, no workspace: a shell in the home directory.
           const txt = padEnd(
-            ` ▫ Blank tab (shell ⇢ start ${P().agentName} yourself)`,
+            ` ▫ Blank tab in ~ (shell ⇢ start ${P().agentName} yourself)`,
+            rowGeom().contentW,
+          );
+          lines.push(
+            `${ESC}[${y};${rightRegion.x0}H${selOn}${isSel ? "" : `${ESC}[38;5;245m`}${txt}${ESC}[0m`,
+          );
+        } else if (row.kind === "blankIn") {
+          // The same shell, but somewhere to work.
+          const txt = padEnd(
+            ` ▫ Blank tab in ${row.p.label} (shell, no session)`,
             rowGeom().contentW,
           );
           lines.push(
@@ -504,14 +537,18 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
     if (!row) return;
     // Bin rows act only through their buttons.
     if (row.kind === "binned") return;
-    const proj = projects[selectedProject];
-    if (!proj) return;
-    if (row.kind === "new") {
-      void actions.newSession(proj.directory).then(refresh).catch(() => {});
-    } else if (row.kind === "blank") {
-      void actions.blankTab(proj.directory).then(refresh).catch(() => {});
+    if (row.kind === "blank") {
+      act("blank tab in ~", () => actions.blankTab("~"));
+    } else if (row.kind === "blankIn") {
+      act(`blank tab in ${row.p.label}`, () =>
+        actions.blankTab(row.p.directory),
+      );
+    } else if (row.kind === "new") {
+      const proj = projects[selectedProject - 1];
+      if (!proj) return;
+      act(`new session in ${proj.label}`, () => actions.newSession(proj.directory));
     } else {
-      void actions.openSession(row.s).then(refresh).catch(() => {});
+      act(`open ${row.s.title || row.s.id}`, () => actions.openSession(row.s));
     }
   }
 

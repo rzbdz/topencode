@@ -140,6 +140,38 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
   let bin: BinEntry[] = [];
   const rowHits = new Map<number, RowHits>();
   let health: HealthReport | null = null;
+  /**
+   * The last action's failure. Every dashboard action is fire-and-forget from
+   * the key/click handler, so without this a failed "new tab" was
+   * indistinguishable from a click that never registered — which is exactly how
+   * the stuck boot lock presented itself.
+   */
+  let actionError: string | null = null;
+  const reportAction = (label: string, err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    actionError = `${label} failed: ${msg}`;
+    render();
+  };
+  /**
+   * Run a dashboard action, then refresh the lists for the hit test. A failure
+   * is shown on the bottom row instead of vanishing into an empty catch.
+   */
+  const act = (label: string, run: () => Promise<void>) => {
+    void (async () => {
+      try {
+        await run();
+      } catch (err) {
+        reportAction(label, err);
+        return;
+      }
+      actionError = null;
+      try {
+        await refresh();
+      } catch (err) {
+        reportAction("refresh", err);
+      }
+    })();
+  };
 
   // A row is a fixed-width block: " ● title…  age  [♻] [✗] [✕]". The strip
   // follows the text instead of the screen edge — on a wide terminal a
@@ -450,11 +482,14 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
 
     // Last row: agent health. A broken binary is the difference between
     // "this tab is broken" and "you cannot open any tab", so it is worth a line.
-    if (health && !health.ok) {
-      const msg = truncate(
-        `⚠ ${P().agentName} unusable — ${health.problem ?? "unknown"}`,
-        cols - 2,
-      );
+    // An action failure outranks it: it is the thing the user just did.
+    const statusLine = actionError
+      ? `⚠ ${actionError}`
+      : health && !health.ok
+        ? `⚠ ${P().agentName} unusable — ${health.problem ?? "unknown"}`
+        : null;
+    if (statusLine) {
+      const msg = truncate(statusLine, cols - 2);
       lines.push(
         `${ESC}[${rows};1H${ESC}[48;5;52m${ESC}[38;5;210m ${padEnd(msg, cols - 1)}${ESC}[0m`,
       );
@@ -495,7 +530,7 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
   function hitTest(x: number, y: number): void {
     if (y === exitRegion.y && x >= exitRegion.x0 && x <= exitRegion.x1) {
       if (confirmExit) {
-        void actions.exitAll().catch(() => {});
+        act("exit all", () => actions.exitAll());
       } else {
         confirmExit = true;
         render();
@@ -513,20 +548,20 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
       render();
     }
     if (y === detachRegion.y && x >= detachRegion.x0 && x <= detachRegion.x1) {
-      void actions.detach().catch(() => {});
+      act("detach", () => actions.detach());
       return;
     }
     const hits = rowHits.get(y);
     if (hits) {
       if (onSlot(x, 2) && hits.close) {
-        void actions.closeSession(hits.close).then(refresh).catch(() => {});
+        act("close tab", () => actions.closeSession(hits.close!));
         return;
       }
       if (onSlot(x, 1)) {
         if (hits.purgeBin) {
           if (confirmPurge === hits.purgeBin.id) {
             confirmPurge = null;
-            void actions.purgeFromBin(hits.purgeBin).then(refresh).catch(() => {});
+            act("delete for good", () => actions.purgeFromBin(hits.purgeBin!));
           } else {
             armPurge(hits.purgeBin.id);
           }
@@ -535,7 +570,7 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
         if (hits.purge) {
           if (confirmPurge === hits.purge.id) {
             confirmPurge = null;
-            void actions.purge(hits.purge).then(refresh).catch(() => {});
+            act("delete", () => actions.purge(hits.purge!));
           } else {
             armPurge(hits.purge.id);
           }
@@ -544,11 +579,11 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
       }
       if (onSlot(x, 0)) {
         if (hits.restore) {
-          void actions.restore(hits.restore).then(refresh).catch(() => {});
+          act("restore", () => actions.restore(hits.restore!));
           return;
         }
         if (hits.recycle) {
-          void actions.recycle(hits.recycle).then(refresh).catch(() => {});
+          act("recycle", () => actions.recycle(hits.recycle!));
           return;
         }
       }
@@ -640,7 +675,7 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
 
   function onKey(seq: string): boolean {
     if (seq === "q" || seq === "\x03") {
-      void actions.detach().catch(() => {});
+      act("detach", () => actions.detach());
       return true;
     }
     if (seq === "\x1b[A" || seq === "k") {
@@ -670,6 +705,7 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
   async function refresh() {
     projects = await actions.loadProjects();
     bin = await actions.loadBin();
+    // The bin can disappear under the selection; fall back to the root row.
     if (selectedProject >= leftRows().length) selectedProject = 0;
     if (selectedRow >= rightRows().length) selectedRow = 0;
     render();
@@ -726,7 +762,11 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
   const onResize = () => render();
   out.on("resize", onResize);
 
-  await refresh();
+  try {
+    await refresh();
+  } catch (err) {
+    reportAction("initial load", err);
+  }
 
   const recheckHealth = async () => {
     if (!actions.checkHealth) return;
@@ -743,7 +783,9 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
   void recheckHealth();
 
   const refreshInterval = setInterval(() => {
-    void refresh();
+    // Background refresh: a transient store read failure should not throw an
+    // unhandled rejection, but it must not be silent either.
+    refresh().catch((err) => reportAction("refresh", err));
     void recheckHealth();
   }, 5000);
 

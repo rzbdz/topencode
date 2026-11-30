@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import type { LiveTab, AttachContext } from "./types.ts";
 import { dashboardCommand } from "./config.ts";
 import { P } from "./profile.ts";
+import { withLock } from "./lock.ts";
 
 /**
  * Product constants, resolved lazily.
@@ -54,9 +55,49 @@ async function tmuxOk(args: string[]): Promise<boolean> {
   return (await tmux(args)).code === 0;
 }
 
+/**
+ * The dashboard drives tmux with plain `tmux` commands, which resolve the
+ * server through `$TMUX` and fall back to the default socket path. If a second
+ * server ever binds that path while the dashboard's own server still holds the
+ * panes, every click lands in the *other* server: the screen never changes and
+ * nothing reports why. (That is not hypothetical — it is what made `home`
+ * appear unresponsive on WSL, where tmux happily lets a newcomer unlink and
+ * re-bind an existing socket path.)
+ *
+ * A dashboard is always started *by* the server as a pane process, so `$TMUX`
+ * names the server that owns it. Recording the pid there and comparing it with
+ * whatever `tmux` reaches now is enough to name the problem out loud.
+ */
+let ownServerPid: number | null = null;
+
+function rememberOwnServer(): void {
+  const tmuxEnv = process.env.TMUX;
+  if (!tmuxEnv) return;
+  const pid = Number(tmuxEnv.split(",")[1]);
+  if (Number.isFinite(pid) && pid > 0) ownServerPid = pid;
+}
+
 export async function sessionExists(): Promise<boolean> {
   return tmuxOk(["has-session", "-t", cfg.session]);
 }
+
+/**
+ * Fail loudly when the tmux this process would talk to is not the one that
+ * started it. Returns a message worth showing the user, or null when fine.
+ */
+export async function describeServerSplit(): Promise<string | null> {
+  if (ownServerPid === null) return null;
+  const r = await tmux(["display-message", "-p", "#{pid}"]);
+  if (r.code !== 0) {
+    return `tmux server ${ownServerPid} is gone (${r.stderr.trim() || "no server"}); run \`${P().name} kill\` and start again`;
+  }
+  const reached = Number(r.stdout.trim());
+  if (!Number.isFinite(reached) || reached === ownServerPid) return null;
+  return `this dashboard belongs to tmux server ${ownServerPid}, but \`tmux\` now reaches server ${reached}; ` +
+    `another server took over the socket. Run \`tmux kill-server\`, then \`${P().name}\` again`;
+}
+
+rememberOwnServer();
 
 export function resolveAttachContext(): AttachContext {
   const tmuxEnv = process.env.TMUX;
@@ -128,9 +169,10 @@ async function applySessionOptions(): Promise<void> {
 }
 
 export async function ensureSession(): Promise<void> {
-  const lock = `${P().name}-boot`;
-  await tmux(["wait-for", "-L", lock]);
-  try {
+  // The lock is a lockfile rather than `tmux wait-for`: see src/lock.ts for why
+  // (a killed process used to leave the boot lock held in the server for ever,
+  // which made every subsequent click in the dashboard do nothing).
+  await withLock(`${P().name}-boot`, async () => {
     if (await sessionExists()) return;
     const dashCmd = dashboardCommand();
     await tmux([
@@ -152,9 +194,7 @@ export async function ensureSession(): Promise<void> {
       cfg.roles.dashboard,
     ]);
     await tmux(["set-option", "-w", "-t", `${cfg.session}:0`, "remain-on-exit", "on"]);
-  } finally {
-    await tmux(["wait-for", "-U", lock]);
-  }
+  });
 }
 
 function windowTarget(windowId: string): string {
@@ -328,9 +368,7 @@ export async function openSessionTab(
   title?: string,
 ): Promise<void> {
   await ensureSession();
-  const lock = `${P().name}-open`;
-  await tmux(["wait-for", "-L", lock]);
-  try {
+  await withLock(`${P().name}-open`, async () => {
     const existing = await findWindowBySession(sessionId);
     if (existing) {
       await selectWindow(existing.windowId);
@@ -344,16 +382,12 @@ export async function openSessionTab(
     await tagPaneRoles(windowId);
     await focusOpencodePane(windowId);
     await selectWindow(windowId);
-  } finally {
-    await tmux(["wait-for", "-U", lock]);
-  }
+  });
 }
 
 export async function newSessionTab(directory: string): Promise<void> {
   await ensureSession();
-  const lock = `${P().name}-open`;
-  await tmux(["wait-for", "-L", lock]);
-  try {
+  await withLock(`${P().name}-open`, async () => {
     const launch = P().launch(directory);
     const windowId = await createTabWindow(directory, launch);
     await tmux([
@@ -377,16 +411,12 @@ export async function newSessionTab(directory: string): Promise<void> {
     await tagPaneRoles(windowId);
     await focusOpencodePane(windowId);
     await selectWindow(windowId);
-  } finally {
-    await tmux(["wait-for", "-U", lock]);
-  }
+  });
 }
 
 export async function newBlankTab(directory: string): Promise<void> {
   await ensureSession();
-  const lock = `${P().name}-open`;
-  await tmux(["wait-for", "-L", lock]);
-  try {
+  await withLock(`${P().name}-open`, async () => {
     const windowId = await createTabWindow(directory, cfg.shell);
     await tmux([
       "set-option",
@@ -409,9 +439,7 @@ export async function newBlankTab(directory: string): Promise<void> {
     await tagPaneRoles(windowId);
     await focusOpencodePane(windowId);
     await selectWindow(windowId);
-  } finally {
-    await tmux(["wait-for", "-U", lock]);
-  }
+  });
 }
 
 export async function sniffPaneSessions(): Promise<

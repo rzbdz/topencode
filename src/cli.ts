@@ -20,6 +20,7 @@ import {
   claimUntaggedTabs,
   newBlankTab,
   adoptRuntimeSessions,
+  describeServerSplit,
 } from "./tmux.ts";
 import { buildStatusViews, LAMP, DESC } from "./status.ts";
 import { fmtAge, fmtBytes, padW, strWidth, truncW } from "./format.ts";
@@ -509,7 +510,13 @@ function makeActions(): DashboardActions {
     blankTab: async (directory: string) => {
       await newBlankTab(directory);
     },
-    checkHealth: async () => P().health(),
+    // A split server outranks the agent probe: if clicks are landing in a
+    // different tmux server, nothing the agent binary does matters.
+    checkHealth: async () => {
+      const split = await describeServerSplit();
+      if (split) return { ok: false, problem: split };
+      return P().health();
+    },
     loadBin: async () => loadBin().sort((a, b) => b.hiddenAt - a.hiddenAt),
     recycle: async (s: SessionView) => {
       await recycleSession(s);

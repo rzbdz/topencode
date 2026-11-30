@@ -34,6 +34,7 @@ export interface SessionView extends AgentSession {
   live: boolean;
   windowIndex?: number;
   windowId?: string;
+  missingDir?: boolean;
 }
 
 export interface ProjectView {

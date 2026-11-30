@@ -9,3 +9,4 @@ import { main } from "../src/cli.ts";
 setProfile(opencodeProfile);
 
 await main();
+

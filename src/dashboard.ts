@@ -491,11 +491,15 @@ export async function runDashboard(actions: DashboardActions): Promise<void> {
               `${ESC}[${y};${g.rowX0}H${selOn}${padEnd(` ${s.live ? "●" : "○"} ${t} ${rt}`, g.bodyW)}${selOff}`,
             );
           } else {
-            const dot = s.live
-              ? `${ESC}[38;5;42m●${ESC}[0m`
-              : `${ESC}[38;5;244m○${ESC}[0m`;
+            const dot = s.missingDir
+              ? `${ESC}[38;5;203m⚠${ESC}[0m`
+              : s.live
+                ? `${ESC}[38;5;42m●${ESC}[0m`
+                : `${ESC}[38;5;244m○${ESC}[0m`;
+            const titleColor = s.missingDir ? `${ESC}[38;5;240m` : "";
+            const titleOff = s.missingDir ? `${ESC}[0m` : "";
             lines.push(
-              `${ESC}[${y};${g.rowX0}H ${dot} ${t} ${ESC}[38;5;244m${rt}${ESC}[0m`,
+              `${ESC}[${y};${g.rowX0}H ${dot} ${titleColor}${t}${titleOff} ${ESC}[38;5;244m${rt}${ESC}[0m`,
             );
           }
           rowHits.set(y, {

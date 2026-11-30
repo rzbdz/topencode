@@ -47,6 +47,7 @@ const profile: Profile = {
     dir: "@oc_dir",
     role: "@oc_role",
     title: "@oc_title",
+    marker: "@topencode",
   },
   roles: { agent: "opencode", shell: "shell", dashboard: "dashboard" },
   shellBin: process.env.TOPENCODE_SHELL ?? "zsh",

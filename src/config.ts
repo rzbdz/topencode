@@ -1,5 +1,14 @@
 import { statSync, accessSync, constants } from "node:fs";
 
+/**
+ * Marks our tmux session so a global hook can identify its panes.
+ *
+ * tmux 3.2a stores session-scoped hooks but never fires them, so pane-level
+ * hooks must be registered globally. The marker keeps every such hook from
+ * acting on the user's other tmux sessions.
+ */
+export const MARKER_VALUE = "1";
+
 export function quoteArg(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }

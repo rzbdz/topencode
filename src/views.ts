@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { existsSync } from "node:fs";
 import type {
   AgentSession,
   LiveTab,
@@ -52,6 +53,7 @@ export function buildProjectViews(
       });
   }
 
+  const dirExists = new Map<string, boolean>();
   const byDir = new Map<string, SessionView[]>();
   for (const s of sessions) {
     // Recycled sessions are filtered here rather than inside the product's
@@ -59,11 +61,17 @@ export function buildProjectViews(
     // session it has so the recycle bin and `list --all` can still see them.
     if (hidden.has(s.id)) continue;
     const hit = liveBySession.get(s.id);
+    let exists = dirExists.get(s.directory);
+    if (exists === undefined) {
+      exists = existsSync(s.directory);
+      dirExists.set(s.directory, exists);
+    }
     const view: SessionView = {
       ...s,
       live: hit !== undefined,
       windowIndex: hit?.windowIndex,
       windowId: hit?.windowId,
+      missingDir: !exists,
     };
     const arr = byDir.get(s.directory) ?? [];
     arr.push(view);

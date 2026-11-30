@@ -48,8 +48,32 @@ Each session tab:
 
 ## Install
 
-Requires: tmux 3.0+, zsh, [Bun](https://bun.sh) 1.3+, plus whichever agent you use
+Requires: tmux 3.0+ (3.5+ for the strongest tab-closing hook; 3.2a has the rest), zsh, [Bun](https://bun.sh) 1.3+, plus whichever agent you use
 (`opencode` or `claude`).
+
+```sh
+./install.sh                  # both binaries -> ~/.local/bin
+./install.sh topencode        # just one product
+./install.sh tclaude
+./install.sh --dry-run        # report what would happen
+```
+
+The script checks prerequisites, installs Bun if it is missing (falling back to
+the npmmirror mirror when `bun.sh` is unreachable), builds both binaries, and
+renames each into place with `mv`, so installing over a running instance is
+safe — the running process keeps its old inode and the next pane picks up the new
+build. It records a non-default agent path (`TOPENCODE_OPENCODE_BIN`) in your
+shell rc, repairs a session left running by an older build, and reports sessions
+whose project directory no longer exists.
+
+| Flag | Effect |
+|---|---|
+| `--dry-run` | Report what would happen, change nothing |
+| `--mirror` / `--no-mirror` | Force, or forbid, the npmmirror download mirror |
+| `--prefix DIR` | Install somewhere other than `~/.local/bin` |
+| `--skip-shell-rc` | Never touch shell rc files |
+
+The equivalent without the installer:
 
 ```sh
 bun install
@@ -58,10 +82,6 @@ bun run install:local:tclaude    # -> ~/.local/bin/tclaude
 bun run install:all              # both
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. Installing over a running instance is
-fine — the installer renames the new build into place rather than overwriting the
-inode, so the running process keeps working and the next pane picks up the new build.
-
 ## Usage
 
 `<cmd>` below is `topencode` or `tclaude`:
@@ -69,15 +89,19 @@ inode, so the running process keeps working and the next pane picks up the new b
 ```sh
 <cmd>                 # attach (create the tmux session if needed)
 <cmd> attach          # same as above
-<cmd> list            # list all sessions grouped by project (plain stdout)
+<cmd> list [--all]    # list all sessions grouped by project
 <cmd> status          # status lamp per open tab
 <cmd> watch           # live-refreshing status view
 <cmd> open <id>       # open/select a tab for a session id
 <cmd> new [dir]       # start a new session tab (default: cwd)
 <cmd> close <tab|id>  # close a tab (does NOT delete the session)
+<cmd> hide <id...>    # recycle: hidden from listings, reversible
+<cmd> unhide <id...>  # take session(s) back out of the recycle bin
+<cmd> bin             # list the recycle bin
 <cmd> delete <id...>  # permanently delete session(s) and all their data
 <cmd> clean [filters] # bulk cleanup, dry run by default
 <cmd> vacuum          # sweep leftovers / compact the store
+<cmd> heal            # reapply tmux options/hooks, clear dead panes
 <cmd> kill            # kill the whole tmux session
 ```
 
@@ -195,16 +219,33 @@ reads the transcripts it writes:
   product's session tagged with its session/dir options (`@oc_*`, `@tc_*`).
   Dormant = everything in the store minus live. No separate state file — state dies
   with the tmux objects, so closed windows and server restarts self-heal.
-- **Idempotent opens** guarded by `tmux wait-for` locks: opening the same session
-  twice selects the existing tab instead of duplicating.
-- **Auto-respawn**: the zsh pane is tagged with the shell role; a `pane-died` hook
-  respawns only shell panes (never the agent), preserving the split.
+- **Idempotent opens** guarded by lockfiles rather than `tmux wait-for`: a killed
+  process used to leave the wait-for lock held in the server for ever, so the
+  dashboard accepted clicks and did nothing.
+- **Hooks are global and guarded**: tmux 3.2a accepts `set-hook -t <session>` and
+  stores it, but never fires it — only the global table runs. The hooks are
+  therefore registered with `-g` and guarded by a per-product session marker
+  (`@topencode` / `@tclaude`), so they can never act on your other tmux sessions.
+- **Exit closes the tab, failures stay visible**: tab windows use
+  `remain-on-exit failed`. A clean exit destroys the pane and the `pane-died` hook
+  closes the tab, so quitting the agent or typing `exit` in the shell pane removes
+  it; a *non-zero* exit keeps the pane so the error stays readable. The launch is
+  also wrapped so an immediately-failing command holds the pane open rather than
+  vanishing before tmux could set the option.
+- **Deleted project directories**: an agent whose cwd is gone exits at once, which
+  would make the tab vanish on click. Such sessions are marked `⚠` in the
+  dashboard, and opening one shows an explanation instead.
+- **Terminal colour queries**: the agent probes the terminal with `OSC 10/11`, and
+  the reply reaches whichever pane has focus — clicking the status bar could route
+  it to the shell, which echoed `rgb:...` garbage. Shell panes set
+  `allow-passthrough off` (pane-scoped, so your global setting is untouched).
+- **Dashboard resilience**: window 0 alone keeps `remain-on-exit on` and is
+  respawned by a `pane-died` hook, so a dashboard crash cannot kill the session.
 - **Quitting the agent leaves a shell behind**: the agent pane's command is
   `<agent> … ; exec <shell> -il`, so Ctrl-C drops you into an interactive login
   shell in the same pane instead of leaving a dead one. Chained with `;` rather than
   `&&` because a signal-killed agent exits non-zero — exactly when you want the
-  shell. Running `exit` in that fallback shell does close the pane; reopen the tab
-  from the dashboard.
+  shell.
 - All tmux options are set **on the product's session only** — your global tmux
   config is untouched.
 
@@ -217,6 +258,7 @@ src/tmux.ts             argv-based tmux driver (bootstrap, tabs, locks, hooks)
 src/dashboard.ts        raw-ANSI + SGR-mouse two-column TUI
 src/status.ts           status classifier + labels
 src/views.ts            store sessions + live tabs -> dashboard model
+src/lock.ts             cross-process lockfiles for session/tab creation
 src/format.ts           width-aware text/byte/age helpers
 src/fileutil.ts         tail/head reads, safe stat
 src/cli.ts              CLI routing, shared by both products
@@ -224,6 +266,7 @@ src/products/opencode/  store.ts · cleanup.ts · status.ts · profile.ts
 src/products/claude/    store.ts · cleanup.ts · status.ts · profile.ts
 bin/topencode.ts        sets the opencode profile
 bin/tclaude.ts          sets the claude profile
+install.sh              one-command build + install for both binaries
 ```
 
 ## Dev

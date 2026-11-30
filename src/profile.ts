@@ -77,7 +77,7 @@ export interface Profile {
   agentName: string;
   tmuxSession: string;
   /** tmux user-option names holding per-window/per-pane state. */
-  opt: { session: string; dir: string; role: string; title: string };
+  opt: { session: string; dir: string; role: string; title: string; marker: string };
   /** Values stored in `opt.role`, used by the pane-died hooks. */
   roles: { agent: string; shell: string; dashboard: string };
   shellBin: string;

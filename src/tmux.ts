@@ -1,8 +1,10 @@
 import { basename } from "node:path";
 import type { LiveTab, AttachContext } from "./types.ts";
-import { dashboardCommand } from "./config.ts";
+import { dashboardCommand, MARKER_VALUE, quoteArg, shellLaunch } from "./config.ts";
 import { P } from "./profile.ts";
 import { withLock } from "./lock.ts";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 
 /**
  * Product constants, resolved lazily.
@@ -116,8 +118,13 @@ async function currentClientSession(): Promise<string | null> {
 async function applySessionOptions(): Promise<void> {
   const set = (args: string[]) =>
     tmux(["set-option", "-t", cfg.session, ...args]);
+  await set([cfg.opt.marker, MARKER_VALUE]);
   await set(["mouse", "on"]);
   await set(["history-limit", String(cfg.historyLimit)]);
+  await set([
+    "remain-on-exit-format",
+    "#[fg=colour203,bold] ✗ exited #{pane_dead_status} #[default]#[fg=colour245] scroll up for the error · Ctrl-b & to close this tab#[default]",
+  ]);
   await set(["base-index", "0"]);
   await set(["pane-base-index", "0"]);
   await set(["renumber-windows", "on"]);
@@ -141,21 +148,7 @@ async function applySessionOptions(): Promise<void> {
   ]);
   await applyWindowFormats();
 
-  await tmux([
-    "set-hook",
-    "-t",
-    cfg.session,
-    "pane-died",
-    `if -F "#{==:#{${cfg.opt.role}},${cfg.roles.shell}}" "respawn-pane -k -c \\"#{pane_current_path}\\" ${cfg.shell}"`,
-  ]);
-  await tmux([
-    "set-hook",
-    "-a",
-    "-t",
-    cfg.session,
-    "pane-died",
-    `if -F "#{==:#{${cfg.opt.role}},${cfg.roles.dashboard}}" "respawn-pane -k ${dashboardCommand()}"`,
-  ]);
+  await applyPaneHooks();
 
   await tmux([
     "bind-key",
@@ -168,12 +161,98 @@ async function applySessionOptions(): Promise<void> {
   ]);
 }
 
+/** Computed per call: `cfg` reads the profile, which is selected at entry. */
+function guard(): string {
+  return `#{==:#{${cfg.opt.marker}},${MARKER_VALUE}}`;
+}
+
+function and(a: string, b: string): string {
+  return `#{&&:${a},${b}}`;
+}
+
+/**
+ * Hooks that must fire for panes this session owns.
+ *
+ * tmux 3.2a accepts `set-hook -t <session>` and stores it, but never fires it;
+ * only the global (`-g`) table actually runs. Every hook is therefore global
+ * and guarded by the session marker, so it cannot touch the user's other tmux
+ * sessions.
+ *
+ * `pane-exited` (which fires on any pane exit, including kill-pane) only exists
+ * from tmux 3.5; on 3.2a only `pane-died` exists, and it fires solely when a
+ * pane's process exits on its own. The tab-closing duty therefore has to work
+ * from `pane-died`, and a tab closed by hand needs no hook at all.
+ */
+async function applyPaneHooks(): Promise<void> {
+  const g = guard();
+  const inTab = and(g, "#{!=:#{window_index},0}");
+  // 3.5+: close the whole tab as soon as one of its panes goes away.
+  await tmux([
+    "set-hook",
+    "-g",
+    "pane-exited",
+    `if -F "${inTab}" kill-window`,
+  ]);
+
+  // Dashboard pane: respawn it, so a dashboard crash cannot kill the session.
+  const dashboard = and(
+    g,
+    `#{==:#{${cfg.opt.role}},${cfg.roles.dashboard}}`,
+  );
+  await tmux([
+    "set-hook",
+    "-g",
+    "pane-died",
+    `if -F "${dashboard}" "respawn-pane -k ${dashboardCommand()}"`,
+  ]);
+  // 3.2a: a tab's last pane exiting (agent quit, `exit` in the shell) leaves a
+  // dead pane behind on its own; close the tab. This is appended, so the
+  // dashboard rule above is evaluated first.
+  await tmux(["set-hook", "-ga", "pane-died", `if -F "${inTab}" kill-window`]);
+}
+
+/**
+ * Bring a session started by an older build up to date without restarting it:
+ * reapply options and hooks, reset per-window `remain-on-exit`, and stop the
+ * shell panes from echoing OSC colour replies as `rgb:...` garbage.
+ */
+export async function healSession(): Promise<void> {
+  if (!(await sessionExists())) return;
+  await applySessionOptions();
+  for (const tab of await listTabs()) {
+    if (tab.windowIndex === 0) continue;
+    await tmux([
+      "set-option",
+      "-wq",
+      "-t",
+      windowTarget(tab.windowId),
+      "remain-on-exit",
+      "failed",
+    ]);
+  }
+  const panes = await tmux([
+    "list-panes",
+    "-s",
+    "-t",
+    cfg.session,
+    "-F",
+    `#{pane_id}\t#{${cfg.opt.role}}`,
+  ]);
+  for (const line of panes.stdout.split("\n").filter((l) => l.length > 0)) {
+    const [paneId, role] = line.split("\t");
+    if (paneId && role === cfg.roles.shell) await denyPassthrough(paneId);
+  }
+}
+
 export async function ensureSession(): Promise<void> {
   // The lock is a lockfile rather than `tmux wait-for`: see src/lock.ts for why
   // (a killed process used to leave the boot lock held in the server for ever,
   // which made every subsequent click in the dashboard do nothing).
   await withLock(`${P().name}-boot`, async () => {
-    if (await sessionExists()) return;
+    if (await sessionExists()) {
+      await healSession();
+      return;
+    }
     const dashCmd = dashboardCommand();
     await tmux([
       "new-session",
@@ -194,6 +273,14 @@ export async function ensureSession(): Promise<void> {
       cfg.roles.dashboard,
     ]);
     await tmux(["set-option", "-w", "-t", `${cfg.session}:0`, "remain-on-exit", "on"]);
+    await tmux([
+      "set-option",
+      "-pq",
+      "-t",
+      `${cfg.session}:0.0`,
+      "remain-on-exit",
+      "on",
+    ]);
   });
 }
 
@@ -295,13 +382,13 @@ async function tagWindow(
     directory,
   ]);
   await tmux([
-    "set-option",
-    "-wq",
-    "-t",
-    windowTarget(windowId),
-    "remain-on-exit",
-    "on",
-  ]);
+      "set-option",
+      "-wq",
+      "-t",
+      windowTarget(windowId),
+      "remain-on-exit",
+      "failed",
+    ]);
 }
 
 function truncTitle(s: string, max: number): string {
@@ -351,7 +438,18 @@ async function tagPaneRoles(windowId: string): Promise<void> {
     if (!paneId) continue;
     const role = idx === "0" ? cfg.roles.agent : cfg.roles.shell;
     await tmux(["set-option", "-pq", "-t", paneId, cfg.opt.role, role]);
+    if (role === cfg.roles.shell) await denyPassthrough(paneId);
   }
+}
+
+/**
+ * The agent asks the terminal for its colours with OSC 10/11, and the reply is
+ * delivered to whichever pane holds focus. Clicking the status bar can route it
+ * to the shell pane, which echoes `rgb:...` at the prompt. Pane-scoped, so the
+ * user's global allow-passthrough is left alone.
+ */
+async function denyPassthrough(paneId: string): Promise<void> {
+  await tmux(["set-option", "-pq", "-t", paneId, "allow-passthrough", "off"]);
 }
 
 async function focusOpencodePane(windowId: string): Promise<void> {
@@ -361,6 +459,41 @@ async function focusOpencodePane(windowId: string): Promise<void> {
 // How the agent pane is launched — its argv, its session flag, and the shell
 // left behind when the agent exits — is the product's business. See
 // `Profile.launch` in profile.ts.
+
+function missingDirCommand(
+  agentName: string,
+  directory: string,
+  sessionId: string,
+): string {
+  const msg = [
+    "",
+    "  This session's directory no longer exists:",
+    `    ${directory}`,
+    "",
+    `  session: ${sessionId}`,
+    "",
+    "  Recreate the directory to resume, or remove the session from the",
+    `  dashboard (✗) and start a new ${agentName} session elsewhere.`,
+    "",
+  ].join("\n");
+  return shellLaunch({
+    shell: cfg.shell,
+    command: `printf '%s\\n' ${quoteArg(msg)}; read -r _`,
+  });
+}
+
+/**
+ * `remain-on-exit` can only be set once tmux has created the window, so a
+ * command that fails immediately (a misconfigured agent binary exits in about a
+ * millisecond) dies before the option applies and the tab-closing hook removes
+ * the tab with no diagnostic. Holding the pane open from inside its own process
+ * closes that gap: a non-zero exit waits for a key, a clean exit still lets the
+ * tab close.
+ */
+function holdOpen(command: string): string {
+  const wrapped = `${command} || { printf '\\n  exited with status %s\\n  press any key to close this tab\\n' "$?"; read -r _; }`;
+  return shellLaunch({ shell: cfg.shell, command: wrapped });
+}
 
 export async function openSessionTab(
   sessionId: string,
@@ -374,11 +507,17 @@ export async function openSessionTab(
       await selectWindow(existing.windowId);
       return;
     }
-    const launch = P().launch(directory, sessionId);
-    const windowId = await createTabWindow(directory, launch);
+    // A missing directory is reported inside the tab rather than left to the
+    // agent to fail on, and the pane itself opens somewhere that exists.
+    const dirOk = existsSync(directory);
+    const launch = dirOk
+      ? holdOpen(P().launch(directory, sessionId))
+      : missingDirCommand(cfg.agentName, directory, sessionId);
+    const cwd = dirOk ? directory : homedir();
+    const windowId = await createTabWindow(cwd, launch);
     await tagWindow(windowId, sessionId, directory);
     if (title) await setWindowTitle(windowId, title);
-    await splitShell(windowId, directory);
+    await splitShell(windowId, cwd);
     await tagPaneRoles(windowId);
     await focusOpencodePane(windowId);
     await selectWindow(windowId);
@@ -388,7 +527,7 @@ export async function openSessionTab(
 export async function newSessionTab(directory: string): Promise<void> {
   await ensureSession();
   await withLock(`${P().name}-open`, async () => {
-    const launch = P().launch(directory);
+    const launch = holdOpen(P().launch(directory));
     const windowId = await createTabWindow(directory, launch);
     await tmux([
       "set-option",
@@ -404,7 +543,7 @@ export async function newSessionTab(directory: string): Promise<void> {
       "-t",
       windowTarget(windowId),
       "remain-on-exit",
-      "on",
+      "failed",
     ]);
     await setWindowTitle(windowId, `＋ ${basename(directory) || directory}`);
     await splitShell(windowId, directory);
@@ -527,6 +666,35 @@ export async function closeTab(ref: string): Promise<boolean> {
   if (target.windowIndex === 0) return false;
   await tmux(["kill-window", "-t", windowTarget(target.windowId)]);
   return true;
+}
+
+export async function cleanDeadPanes(): Promise<number> {
+  if (!(await sessionExists())) return 0;
+  const r = await tmux([
+    "list-panes",
+    "-s",
+    "-t",
+    cfg.session,
+    "-F",
+    "#{pane_dead}\t#{pane_id}\t#{window_index}",
+  ]);
+  if (r.code !== 0) return 0;
+  const dead = r.stdout
+    .split("\n")
+    .filter((l) => l.length > 0)
+    .map((l) => l.split("\t"))
+    .filter(([isDead]) => isDead === "1");
+
+  let removed = 0;
+  for (const [, paneId, windowIndex] of dead) {
+    if (!paneId) continue;
+    const cmd =
+      windowIndex === "0"
+        ? ["respawn-pane", "-k", "-t", paneId, dashboardCommand()]
+        : ["kill-pane", "-t", paneId];
+    if (await tmuxOk(cmd)) removed += 1;
+  }
+  return removed;
 }
 
 export async function killSession(): Promise<void> {

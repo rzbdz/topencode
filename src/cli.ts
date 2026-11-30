@@ -19,6 +19,8 @@ import {
   closeTabByWindowId,
   claimUntaggedTabs,
   newBlankTab,
+  healSession,
+  cleanDeadPanes,
   adoptRuntimeSessions,
   describeServerSplit,
 } from "./tmux.ts";
@@ -557,6 +559,7 @@ Usage:
   ${p} bin             list the recycle bin
   ${p} delete <id...>  permanently delete session(s) and all their data
   ${p} clean [filters] bulk cleanup (dry run by default)
+  ${p} heal            reapply tmux options/hooks, clear dead panes
   ${p} vacuum          sweep leftovers / reclaim disk space
   ${p} kill            kill the whole ${p} tmux session
 `);
@@ -619,6 +622,17 @@ export async function main(): Promise<void> {
     case "clean":
       await cmdClean(rest);
       break;
+    case "heal":
+    case "repair": {
+      await healSession();
+      const n = await cleanDeadPanes();
+      console.log(
+        n === 0
+          ? "Session repaired; no dead panes."
+          : `Session repaired; cleared ${n} dead pane(s).`,
+      );
+      break;
+    }
     case "vacuum":
       await cmdVacuum();
       break;

@@ -42,6 +42,7 @@ const profile: Profile = {
     dir: "@tc_dir",
     role: "@tc_role",
     title: "@tc_title",
+    marker: "@tclaude",
   },
   roles: { agent: "claude", shell: "shell", dashboard: "dashboard" },
   shellBin: process.env.TCLAUDE_SHELL ?? "zsh",

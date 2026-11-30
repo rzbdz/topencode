@@ -53,6 +53,16 @@ async function tmux(
   return { code, stdout, stderr };
 }
 
+/** Set TOPENCODE_DEBUG=1 (or TCLAUDE_DEBUG=1) to trace tmux calls on stderr. */
+function debugLog(label: string, r: { code: number; stdout: string; stderr: string }, value?: unknown) {
+  if (!process.env.TOPENCODE_DEBUG && !process.env.TCLAUDE_DEBUG) return;
+  process.stderr.write(
+    `debug ${label}: rc=${r.code} out=${JSON.stringify(r.stdout.trim())} err=${JSON.stringify(r.stderr.trim())}` +
+      (value === undefined ? "" : ` => ${JSON.stringify(value)}`) +
+      "\n",
+  );
+}
+
 async function tmuxOk(args: string[]): Promise<boolean> {
   return (await tmux(args)).code === 0;
 }
@@ -121,8 +131,7 @@ async function applySessionOptions(): Promise<void> {
   await set([cfg.opt.marker, MARKER_VALUE]);
   await set(["mouse", "on"]);
   await set(["history-limit", String(cfg.historyLimit)]);
-  // tmux 3.3+ only; 3.2a has no such option and would reject it.
-  if (optionSupported("remain-on-exit-format")) {
+  if (atLeast(3, 3)) {
     await set([
       "remain-on-exit-format",
       "#[fg=colour203,bold] ✗ exited #{pane_dead_status} #[default]#[fg=colour245] scroll up for the error · Ctrl-b & to close this tab#[default]",
@@ -181,21 +190,26 @@ function and(a: string, b: string): string {
  * and guarded by the session marker, so it cannot touch the user's other tmux
  * sessions.
  *
- * `pane-exited` (which fires on any pane exit, including kill-pane) only exists
- * from tmux 3.5; on 3.2a only `pane-died` exists, and it fires solely when a
- * pane's process exits on its own. The tab-closing duty therefore has to work
- * from `pane-died`, and a tab closed by hand needs no hook at all.
+ * `pane-exited` only exists from tmux 3.5, and 3.2a/b at most *stores* an
+ * unknown hook name without ever firing it, so the version is checked rather
+ * than assumed. On older servers the `pane-died` rule below is the whole
+ * mechanism; it fires when a pane's process exits on its own, which is the case
+ * that used to strand a dead pane.
  */
 async function applyPaneHooks(): Promise<void> {
   const g = guard();
   const inTab = and(g, "#{!=:#{window_index},0}");
-  // 3.5+: close the whole tab as soon as one of its panes goes away.
-  await tmux([
-    "set-hook",
-    "-g",
-    "pane-exited",
-    `if -F "${inTab}" kill-window`,
-  ]);
+
+  // Close a tab when its last pane goes away. From 3.5 `pane-exited` covers
+  // clean exits too; older servers only have the pane-died path below.
+  if (atLeast(3, 5)) {
+    await tmux([
+      "set-hook",
+      "-g",
+      "pane-exited",
+      `if -F "${inTab}" kill-window`,
+    ]);
+  }
 
   // Dashboard pane: respawn it, so a dashboard crash cannot kill the session.
   const dashboard = and(
@@ -208,9 +222,8 @@ async function applyPaneHooks(): Promise<void> {
     "pane-died",
     `if -F "${dashboard}" "respawn-pane -k ${dashboardCommand()}"`,
   ]);
-  // 3.2a: a tab's last pane exiting (agent quit, `exit` in the shell) leaves a
-  // dead pane behind on its own; close the tab. This is appended, so the
-  // dashboard rule above is evaluated first.
+  // A tab's last pane exiting (agent quit, `exit` in the shell) leaves a dead
+  // pane behind; close the tab. Appended, so the dashboard rule above runs first.
   await tmux(["set-hook", "-ga", "pane-died", `if -F "${inTab}" kill-window`]);
 }
 
@@ -221,7 +234,8 @@ async function applyPaneHooks(): Promise<void> {
  */
 export async function healSession(): Promise<void> {
   if (!(await sessionExists())) return;
-  await loadOptionCache();
+  await loadVersion();
+  debugLog("heal", { code: 0, stdout: "", stderr: "" }, { version: tmuxVersion });
   await applySessionOptions();
   for (const tab of await listTabs()) {
     if (tab.windowIndex === 0) continue;
@@ -231,7 +245,7 @@ export async function healSession(): Promise<void> {
       "-t",
       windowTarget(tab.windowId),
       "remain-on-exit",
-      "failed",
+      holdValue(),
     ]);
   }
   const panes = await tmux([
@@ -257,7 +271,7 @@ export async function ensureSession(): Promise<void> {
       await healSession();
       return;
     }
-    await loadOptionCache();
+    await loadVersion();
     const dashCmd = dashboardCommand();
     await tmux([
       "new-session",
@@ -387,13 +401,13 @@ async function tagWindow(
     directory,
   ]);
   await tmux([
-      "set-option",
-      "-wq",
-      "-t",
-      windowTarget(windowId),
-      "remain-on-exit",
-      "failed",
-    ]);
+    "set-option",
+    "-wq",
+    "-t",
+    windowTarget(windowId),
+    "remain-on-exit",
+    holdValue(),
+  ]);
 }
 
 function truncTitle(s: string, max: number): string {
@@ -454,32 +468,40 @@ async function tagPaneRoles(windowId: string): Promise<void> {
  * user's global allow-passthrough is left alone.
  */
 async function denyPassthrough(paneId: string): Promise<void> {
-  if (!optionSupported("allow-passthrough")) return; // tmux >= 3.3 only
+  if (!atLeast(3, 3)) return; // allow-passthrough is 3.3+
   await tmux(["set-option", "-pq", "-t", paneId, "allow-passthrough", "off"]);
 }
 
 /**
- * Whether this tmux server knows a given option.
+ * The tmux version this process talks to, cached after the first probe.
  *
- * Newer tmux options are the kind of thing that fails per-pane rather than at
- * startup: 3.2a rejects `allow-passthrough` and `remain-on-exit-format`, and
- * `set-option -q` hides the error so the feature silently does nothing. Asking
- * once and caching keeps the calls honest on both old and new servers.
+ * Capability differences here are per-version, not per-option: `failed` as a
+ * `remain-on-exit` value and the `pane-exited` hook both arrived in later tmux
+ * releases, and an older server either rejects the value or silently stores a
+ * hook for an event it never emits. Asking the version once is the only check
+ * that actually distinguishes them.
  */
-let optionCache: Map<string, boolean> | null = null;
-async function loadOptionCache(): Promise<void> {
-  const r = await tmux(["show-options", "-g"]);
-  const cache = new Map<string, boolean>();
-  if (r.code === 0) {
-    for (const line of r.stdout.split("\n")) {
-      const name = line.trim().split(/\s+/)[0];
-      if (name) cache.set(name, true);
-    }
-  }
-  optionCache = cache;
+let tmuxVersion: number[] | null = null;
+async function loadVersion(): Promise<void> {
+  const r = await tmux(["display-message", "-p", "#{version}"]);
+  const m = r.stdout.match(/(\d+)\.(\d+)/);
+  tmuxVersion = m ? [Number(m[1]), Number(m[2])] : [0, 0];
+  debugLog(`tmux version probe`, r, tmuxVersion);
 }
-function optionSupported(name: string): boolean {
-  return optionCache === null || optionCache.has(name);
+function atLeast(major: number, minor: number): boolean {
+  if (!tmuxVersion) return true; // unknown: assume modern, callers still guard
+  const [a, b] = tmuxVersion;
+  return a > major || (a === major && b >= minor);
+}
+
+/**
+ * Value for `remain-on-exit` on a tab window. `failed` (keep only non-zero
+ * exits) needs tmux 3.4+; older servers reject it and silently keep the default,
+ * which is the dead-pane behaviour we are avoiding. `on` plus the pane-died
+ * hook closes the tab on a clean exit either way.
+ */
+function holdValue(): "failed" | "on" {
+  return atLeast(3, 4) ? "failed" : "on";
 }
 
 async function focusOpencodePane(windowId: string): Promise<void> {
@@ -573,7 +595,7 @@ export async function newSessionTab(directory: string): Promise<void> {
       "-t",
       windowTarget(windowId),
       "remain-on-exit",
-      "failed",
+      holdValue(),
     ]);
     await setWindowTitle(windowId, `＋ ${basename(directory) || directory}`);
     await splitShell(windowId, directory);
@@ -601,7 +623,7 @@ export async function newBlankTab(directory: string): Promise<void> {
       "-t",
       windowTarget(windowId),
       "remain-on-exit",
-      "on",
+      holdValue(),
     ]);
     await setWindowTitle(windowId, `▫ shell`);
     await splitShell(windowId, directory);

@@ -1,9 +1,10 @@
-import { basename } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { LiveTab, AttachContext } from "./types.ts";
 import { dashboardCommand, MARKER_VALUE, quoteArg, shellLaunch } from "./config.ts";
 import { P } from "./profile.ts";
 import { withLock } from "./lock.ts";
-import { existsSync } from "node:fs";
+import { stateDir } from "./mask.ts";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 
 /**
@@ -37,14 +38,187 @@ const cfg = {
   },
 };
 
-async function tmux(
-  args: string[],
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(["tmux", ...args], {
+/**
+ * Where this tool keeps its tmux socket.
+ *
+ * Left alone, tmux puts it in `$TMUX_TMPDIR` (or `/tmp`) as
+ * `<dir>/tmux-<uid>/default`. On WSL that default is a trap: every temp-dir
+ * sweeper on the box — `systemd-tmpfiles` (its `/tmp` entry is type `D`, which
+ * deletes old entries), `tmpreaper`, and the space-guard/space-used cleaners
+ * that this machine runs every few minutes — deletes entries under `/tmp` by
+ * age. A tmux socket is a Unix socket *file*, so once its parent directory is
+ * old enough the sweeper does `rm -rf` on it; the server keeps running (a
+ * deleted socket still has its inode open) but the path is gone, and every new
+ * `tmux` invocation fails with "No such file or directory". That is exactly the
+ * "tmux server … is gone" state the dashboard then reports, and
+ * `tmux kill-server` cannot help because it cannot reach the server either.
+ *
+ * So the socket lives in our own state directory, which no sweeper touches.
+ * An explicit `TMUX_TMPDIR` still wins: a deliberate choice should not be
+ * overridden.
+ *
+ * Two socket paths can therefore be live during the upgrade: the legacy one
+ * (`/tmp` or whatever the environment used before this build) and ours. The
+ * server this process was started *by* is always the one to keep using — its
+ * `$TMUX` names the path — so a session started under the old build stays
+ * reachable until it is restarted, and only then does the new path take over.
+ */
+function stateSocketDir(): string {
+  return stateDir();
+}
+
+/** The pre-upgrade location: whatever `TMUX_TMPDIR` said, else tmux's `/tmp`. */
+function legacySocketDir(): string {
+  const env = process.env.TMUX_TMPDIR;
+  return env && env.length > 0 ? env : "/tmp";
+}
+
+/**
+ * Does a tmux server answer on this socket path right now?
+ *
+ * Cheaper and more honest than trusting the path's existence: a sweep can
+ * leave a zero-byte file behind (or tmux itself can re-create an empty one),
+ * so the only proof of life is the server answering.
+ */
+function serverAnswersOn(socket: string): boolean {
+  if (!existsSync(socket)) return false;
+  const r = Bun.spawnSync(["tmux", "-S", socket, "list-sessions"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  return r.exitCode === 0;
+}
+
+/**
+ * `$TMUX` is `<socket-path>,<pid>,<session-id>`. The path is what the server
+ * that started this process listens on — legacy `/tmp` path or ours, it does
+ * not matter: it is by definition the right one to keep using.
+ */
+function socketPathFromEnv(): string | null {
+  const tmuxEnv = process.env.TMUX;
+  if (!tmuxEnv) return null;
+  const path = tmuxEnv.split(",")[0];
+  return path && path.startsWith("/") ? path : null;
+}
+
+function dirOf(tmuxTmpDir: string): string {
+  return join(tmuxTmpDir, `tmux-${uid()}`);
+}
+
+function hasSessionIn(dir: string): boolean {
+  const socket = join(dir, "default");
+  // No path, or a zero-byte path: a sweeper unlinked the socket and something
+  // re-created an empty file. Either way there is no server to reach.
+  if (!existsSync(socket) || isEmptySocket(socket)) return false;
+  const r = Bun.spawnSync(["tmux", "-S", socket, "has-session", "-t", cfg.session], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  return r.exitCode === 0;
+}
+
+/** The socket directory this process should talk to. */
+function socketDir(): string {
+  // An explicit TMUX_TMPDIR is a user decision; tmux's own naming applies.
+  const explicit = process.env.TMUX_TMPDIR;
+  if (explicit && explicit.length > 0) return dirOf(explicit);
+  // Started by a server (the dashboard, or any child): keep that server's
+  // directory, which may be the legacy one if this session predates the move.
+  const fromEnv = socketPathFromEnv();
+  if (fromEnv) return dirname(fromEnv);
+  // A fresh CLI invocation: adopt a session still held by a legacy server so
+  // installing over a running session does not orphan it, and fall back to our
+  // own directory only when there is nothing to adopt.
+  const legacy = dirOf(legacySocketDir());
+  const own = dirOf(stateSocketDir());
+  if (legacy !== own && hasSessionIn(legacy)) return legacy;
+  return own;
+}
+
+/** A socket path that exists but has no listener: size 0, unlike a live socket. */
+function isEmptySocket(path: string): boolean {
+  try {
+    return statSync(path).size === 0;
+  } catch {
+    return false;
+  }
+}
+
+function uid(): number {
+  return typeof process.getuid === "function" ? process.getuid() : 0;
+}
+
+/**
+ * The socket directory, resolved once per process, on first use rather than at
+ * import time.
+ *
+ * `stateSocketDir()` reads the active profile, and the entry points select one
+ * only after this module has been imported — a module-level call would throw
+ * "no profile selected" before `main()` ever runs.
+ *
+ * A process started *outside* a server may later have to recover from a swept
+ * socket. tmux resolves its socket as `$TMUX` first, so the only way to pin a
+ * specific path is a socket path we know: `-S`. Everything goes through
+ * `spawnTmux`, which passes it.
+ */
+let resolvedSocketDir: string | null = null;
+function socketDirCached(): string {
+  if (resolvedSocketDir === null) {
+    resolvedSocketDir = socketDir();
+  }
+  return resolvedSocketDir;
+}
+
+/** The `tmux-<uid>` directory for the socket chosen above. */
+function tmuxSocketDir(): string {
+  return socketDirCached();
+}
+
+function tmuxSocketPath(): string {
+  return join(tmuxSocketDir(), "default");
+}
+
+/**
+ * Make sure the socket's parent directory exists before tmux is called.
+ *
+ * tmux creates it itself, but only for a *new* server; the health check below
+ * also wants it to exist so it can tell "the socket was deleted" apart from
+ * "no server was ever started here".
+ */
+function ensureSocketDir(): void {
+  try {
+    mkdirSync(tmuxSocketDir(), { recursive: true, mode: 0o700 });
+  } catch {}
+}
+
+/** Does the socket *file* exist at the path tmux would use? */
+export function socketPresent(): boolean {
+  return existsSync(tmuxSocketPath());
+}
+
+/** Spawn tmux pinned to the socket this process decided on. */
+function spawnTmux(args: string[], stdio: "pipe" | "inherit" = "pipe") {
+  const socket = tmuxSocketPath();
+  if (stdio === "inherit") {
+    return Bun.spawn(["tmux", "-S", socket, ...args], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+  }
+  return Bun.spawn(["tmux", "-S", socket, ...args], {
     stdout: "pipe",
     stderr: "pipe",
     stdin: "inherit",
   });
+}
+
+async function tmux(
+  args: string[],
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  ensureSocketDir();
+  const proc = spawnTmux(args);
+
   const [stdout, stderr] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -101,12 +275,49 @@ export async function describeServerSplit(): Promise<string | null> {
   if (ownServerPid === null) return null;
   const r = await tmux(["display-message", "-p", "#{pid}"]);
   if (r.code !== 0) {
+    // The server that started this dashboard is its parent, so check the pid
+    // before blaming it: if it is alive with an unlinked socket, the WSL
+    // temp-sweeper took the path (see `socketDir`), and no `kill-server` can
+    // reach it — the fix is to signal the pid. Anything else is tmux's own
+    // error, reported verbatim.
+    if (pidAlive(ownServerPid) && orphanedServerPid() !== null) {
+      return (
+        `tmux server ${ownServerPid} is still running but its socket was swept away — ` +
+        `kill ${ownServerPid}, then run \`${P().name}\` again`
+      );
+    }
     return `tmux server ${ownServerPid} is gone (${r.stderr.trim() || "no server"}); run \`${P().name} kill\` and start again`;
   }
   const reached = Number(r.stdout.trim());
   if (!Number.isFinite(reached) || reached === ownServerPid) return null;
   return `this dashboard belongs to tmux server ${ownServerPid}, but \`tmux\` now reaches server ${reached}; ` +
     `another server took over the socket. Run \`tmux kill-server\`, then \`${P().name}\` again`;
+}
+
+/** Is `pid` a live process? `EPERM` still means alive. */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * The state the dashboard needs to explain: its server is alive but no tmux
+ * client can reach it because the socket path was swept away. Returns the
+ * server pid in that case, null otherwise (including when the server is
+ * simply gone).
+ */
+export function orphanedServerPid(): number | null {
+  if (ownServerPid === null) return null;
+  if (!pidAlive(ownServerPid)) return null;
+  const fromEnv = socketPathFromEnv();
+  if (fromEnv === null) return null;
+  // The server answering on its own recorded path is the normal case.
+  if (serverAnswersOn(fromEnv)) return null;
+  return ownServerPid;
 }
 
 rememberOwnServer();
@@ -900,26 +1111,99 @@ export async function reapplyConfig(): Promise<void> {
   await applyWindowFormats();
 }
 
+/**
+ * Recover from a swept socket: kill the unreachable server and start over.
+ * Returns true when a restart happened and the caller may continue as usual.
+ *
+ * Only this process's *own* server is considered (`$TMUX`), and only the one
+ * this tool's session lives in — a server started by hand in a terminal, or
+ * belonging to another tool, is never touched.
+ *
+ * After the kill, the socket directory is forced back to our own path: with
+ * `$TMUX` still naming the legacy directory, the rest of this process would
+ * otherwise start a new server right back under `/tmp`, where the same sweeper
+ * will take it again.
+ */
+export async function recoverOrphanedServer(): Promise<boolean> {
+  const pid = orphanedServerPid();
+  if (pid === null) return false;
+  // Log the panes before the server takes them down; this is the only notice
+  // the user gets about work that is about to stop.
+  const doomed = await panePidsOf(pid);
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return false;
+  }
+  // Wait for the old server to let go of the session before a new one is
+  // started; it has to tear down every pane, which can take a moment.
+  for (let i = 0; i < 50; i++) {
+    if (!pidAlive(pid)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (pidAlive(pid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+  }
+  ownServerPid = null;
+  resolvedSocketDir = dirOf(stateSocketDir());
+  if (doomed.length > 0) {
+    process.stderr.write(
+      `note: restarted from a swept tmux socket (server ${pid}); ${doomed.length} pane process(es) were stopped: ` +
+        `${doomed.slice(0, 5).join(", ")}${doomed.length > 5 ? ", …" : ""}\n`,
+    );
+  } else {
+    process.stderr.write(`note: restarted from a swept tmux socket (server ${pid})\n`);
+  }
+  return true;
+}
+
+/**
+ * Pane pids of the server `pid`, read straight from `/proc`: this runs when
+ * the server cannot be reached over its socket, and a lost socket is exactly
+ * when we want to know what is inside. Children of the server, minus the
+ * server's own `tmux` grandchildren, is the best available approximation —
+ * each pane leads its own process group.
+ */
+async function panePidsOf(pid: number): Promise<number[]> {
+  const pids = await childPids(pid);
+  const out: number[] = [];
+  for (const p of pids) {
+    let cmdline = "";
+    try {
+      cmdline = await Bun.file(`/proc/${p}/cmdline`).text();
+    } catch {
+      continue;
+    }
+    const argv0 = cmdline.split("\0")[0] ?? "";
+    if (basename(argv0) === "tmux") continue;
+    out.push(p);
+  }
+  return out;
+}
+
 export async function attach(): Promise<void> {
+  // Recovery must come first: the dashboard's own server may have lost its
+  // socket path (see `socketDir`), and then neither a session check nor the
+  // attach itself can reach it. `recoverOrphanedServer` is a no-op when the
+  // server we came from is a plain terminal session rather than ours.
+  await recoverOrphanedServer();
+  await ensureSession();
   await reapplyConfig();
   const ctx = resolveAttachContext();
+  // Inside the dashboard's own session, there is nothing to attach to: the
+  // terminal already shows something. Select the home tab, which is what an
+  // attach request from within the session means.
   if (ctx.kind === "inside-own") {
     await selectWindow("home");
     return;
   }
   if (ctx.kind === "inside-other") {
-    const proc = Bun.spawn(["tmux", "switch-client", "-t", cfg.session], {
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-    });
+    const proc = spawnTmux(["switch-client", "-t", cfg.session], "inherit");
     await proc.exited;
     return;
   }
-  const proc = Bun.spawn(["tmux", "attach-session", "-t", cfg.session], {
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
+  const proc = spawnTmux(["attach-session", "-t", cfg.session], "inherit");
   await proc.exited;
 }

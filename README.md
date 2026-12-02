@@ -105,7 +105,7 @@ bun run install:all              # both
 <cmd> kill            # kill the whole tmux session
 ```
 
-- **Attach from outside tmux** → `tmux attach`.
+- **Attach** → run the command with no arguments (`tclaude`); it creates the session if needed and attaches. Attaching by hand with plain `tmux attach` also works, but only if it is pointed at the same socket the tool uses — see [tmux socket](#tmux-socket).
 - **Attach from inside another tmux** → `switch-client` (no nested tmux trap).
 - Clicking a session in the dashboard: if it's already live, jumps to its tab; if dormant, opens a new tab and launches the agent on it.
 - **⌂ home** (top of the project column) offers one row, **▫ Blank tab in ~**: a shell tab in your home directory, no workspace, no agent. Each project's own **▫ Blank tab in <project>** does the same in that directory. Neither creates a session; start the agent in the pane yourself, or use **＋ New session**.
@@ -268,6 +268,35 @@ bin/topencode.ts        sets the opencode profile
 bin/tclaude.ts          sets the claude profile
 install.sh              one-command build + install for both binaries
 ```
+
+### tmux socket
+
+The tool does not use tmux's default socket. tmux would put it at
+`/tmp/tmux-<uid>/default`, and on WSL (and any box running a temp-dir sweeper —
+`systemd-tmpfiles`, `tmpreaper`, or a disk-pressure cleaner) the *directory* gets
+deleted once it is old enough. A Unix socket survives as an open inode, so the
+server keeps running while the path disappears: every new `tmux` call then fails
+with "No such file or directory", `tmux kill-server` cannot reach it, and the
+dashboard is left saying the server is gone.
+
+Instead the socket lives in the tool's own state directory,
+`~/.local/state/<product>/tmux-<uid>/default`, which no sweeper touches. tmux
+also writes that path into `$TMUX` and the pane environment, so the dashboard and
+the agent panes it starts all agree on it. An explicit `TMUX_TMPDIR` is honoured
+instead.
+
+Consequences worth knowing:
+
+- Attach by hand with `tmux -S ~/.local/state/tclaude/tmux-0/default attach`, or
+  simply run `tclaude`. Plain `tmux attach` looks at the default socket and will
+  not find it.
+- A session started by an older build stays on the legacy `/tmp` socket. It is
+  still reachable: a fresh CLI invocation adopts it, and the dashboard it started
+  keeps using it through `$TMUX`. Once that session is killed, the next start
+  uses the new path.
+- If an old server's socket *was* already swept away by a sweeper, starting the
+  tool reports the situation and recovers: it kills the unreachable server (it
+  knows the pid from `$TMUX`) and starts a fresh one.
 
 ## Dev
 

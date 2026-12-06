@@ -12,7 +12,14 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+} from "node:fs";
 import type { AgentSession } from "../../types.ts";
 import { readHead, readTail, statSafe, type FileStat } from "../../fileutil.ts";
 
@@ -41,14 +48,21 @@ export function slugOf(path: string): string {
 }
 
 /**
- * slug -> real directory, from ~/.claude.json's project map. That file is the
- * only place the un-slugged paths are recorded, and it is rewritten by every
- * running Claude Code, so it is cached briefly rather than read per session.
+ * slug -> real directory, for the projects ~/.claude.json knows about. That
+ * file is rewritten by every running Claude Code, so it is cached briefly
+ * rather than read per session.
+ *
+ * It is not enough on its own: Claude Code only records a project there once
+ * it is trusted, so a session in a throwaway directory (or one that only ran
+ * `-p`) can be missing even though its transcript exists. Every slug under the
+ * projects tree therefore gets an entry too, from its newest transcript's cwd —
+ * Claude Code keys the directory on the process cwd, so a transcript's last
+ * cwd is the right answer in the ordinary case and the only candidate when the
+ * file is silent.
  */
 let projectMap: { at: number; map: Map<string, string> } | null = null;
 
-export function projectPaths(): Map<string, string> {
-  if (projectMap && Date.now() - projectMap.at < 30_000) return projectMap.map;
+function discoverProjectPaths(): Map<string, string> {
   const map = new Map<string, string>();
   try {
     const json = JSON.parse(readFileSync(CLAUDE_JSON, "utf8")) as {
@@ -56,6 +70,73 @@ export function projectPaths(): Map<string, string> {
     };
     for (const p of Object.keys(json.projects ?? {})) map.set(slugOf(p), p);
   } catch {}
+  for (const [slug, dir] of latestCwdBySlug(map)) {
+    if (!map.has(slug)) map.set(slug, dir);
+  }
+  return map;
+}
+
+/** For each project directory on disk, the cwd of its newest transcript. */
+function latestCwdBySlug(known: Map<string, string>): Map<string, string> {
+  const out = new Map<string, string>();
+  const newest = new Map<string, number>();
+  let dirs: string[];
+  try {
+    dirs = readdirSync(PROJECTS_DIR);
+  } catch {
+    return out;
+  }
+  for (const dir of dirs) {
+    if (known.has(dir)) continue;
+    let entries: string[];
+    try {
+      entries = readdirSync(join(PROJECTS_DIR, dir));
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (!e.endsWith(".jsonl") || !UUID_RE.test(e.slice(0, -6))) continue;
+      const path = join(PROJECTS_DIR, dir, e);
+      const st = statSafe(path);
+      if (!st || st.mtimeMs <= (newest.get(dir) ?? 0)) continue;
+      newest.set(dir, st.mtimeMs);
+      const cwd = cwdFromHead(path);
+      if (cwd) out.set(dir, cwd);
+    }
+  }
+  return out;
+}
+
+/** The first cwd a transcript records, read from a bounded head slice. */
+function cwdFromHead(path: string): string | null {
+  try {
+    const head = readHeadSyncBounded(path, HEAD_BYTES);
+    for (const line of head.split("\n")) {
+      if (!line.includes('"cwd"')) continue;
+      try {
+        const row = JSON.parse(line) as { cwd?: unknown };
+        if (typeof row.cwd === "string" && row.cwd) return row.cwd;
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
+/** Read at most `bytes` from the start of a file. */
+function readHeadSyncBounded(path: string, bytes: number): string {
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.alloc(bytes);
+    const n = readSync(fd, buf, 0, bytes, 0);
+    return buf.subarray(0, n).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function projectPaths(): Map<string, string> {
+  if (projectMap && Date.now() - projectMap.at < 30_000) return projectMap.map;
+  const map = discoverProjectPaths();
   projectMap = { at: Date.now(), map };
   return map;
 }

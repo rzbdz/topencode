@@ -483,6 +483,43 @@ async function cmdClose(ref: string): Promise<void> {
   console.log(ok ? `Closed tab ${ref}` : `No tab matching ${ref}`);
 }
 
+/**
+ * Set a session's title through the product's own rename, so the listing, the
+ * tab bar and the agent's own session picker all agree. With no title, the
+ * current one is printed — cheap, and handy for scripting.
+ */
+async function cmdRename(ref: string, titleParts: string[]): Promise<void> {
+  const sessions = await P().sessions.list();
+  const matches = sessions.filter(
+    (s) => s.id === ref || s.id.startsWith(ref),
+  );
+  if (matches.length === 0) {
+    console.error(`No session matching ${ref}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (matches.length > 1) {
+    console.error(`"${ref}" matches ${matches.length} sessions; give more of the id:`);
+    for (const s of matches) console.error(`  ${s.id}  ${s.title}`);
+    process.exitCode = 1;
+    return;
+  }
+  const s = matches[0];
+  if (titleParts.length === 0) {
+    console.log(s.title || "(untitled)");
+    return;
+  }
+  const rename = P().sessions.rename;
+  if (!rename) {
+    console.error(`${P().name} has no rename support for ${P().agentName}`);
+    process.exitCode = 1;
+    return;
+  }
+  const title = titleParts.join(" ");
+  await rename(s.id, title, s.directory);
+  console.log(`Renamed ${s.id}\n  ${s.title} → ${title}`);
+}
+
 function makeActions(): DashboardActions {
   return {
     loadProjects: async () => {
@@ -554,6 +591,9 @@ Usage:
   ${p} open <id>       open/select a tab for session id (restores if recycled)
   ${p} new [dir]       start a new ${P().agentName} session tab (default: cwd)
   ${p} close <tab|id>  close a tab (does not delete the session)
+  ${p} rename <id> [title]
+                       show a session's title, or set it through the agent's
+                       own rename (shows up in the agent's session picker too)
   ${p} hide <id...>    recycle session(s): hidden from listings, reversible
   ${p} unhide <id...>  take session(s) back out of the recycle bin
   ${p} bin             list the recycle bin
@@ -595,6 +635,11 @@ export async function main(): Promise<void> {
       if (!rest[0]) return usage();
       await cmdClose(rest[0]);
       break;
+    case "rename": {
+      if (!rest[0]) return usage();
+      await cmdRename(rest[0], rest.slice(1));
+      break;
+    }
     case "hide": {
       const ids = rest.filter((a) => !a.startsWith("-"));
       if (ids.length === 0) return usage();

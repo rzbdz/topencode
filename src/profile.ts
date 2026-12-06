@@ -104,6 +104,11 @@ export interface Profile {
       directory: string,
       taken: Set<string>,
     ): Promise<{ id: string; title: string } | null>;
+    /**
+     * Set the conversation's own title, through the agent's native rename. A
+     * product without a rename primitive omits this, and `rename` says so.
+     */
+    rename?(sessionId: string, title: string, directory?: string): Promise<void>;
   };
 
   cleanup: {

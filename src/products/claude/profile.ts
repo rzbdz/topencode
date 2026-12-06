@@ -149,6 +149,8 @@ const profile: Profile = {
     title: (id: string) => store.sessionTitle(id),
     newestUnclaimed: (directory: string, taken: Set<string>) =>
       store.newestUnclaimedSession(directory, taken),
+    rename: async (id: string, title: string, directory?: string) =>
+      store.renameSession(id, title, profile.resolveBin().path, directory),
   },
 
   cleanup: {

@@ -249,7 +249,9 @@ fi
 if [ "$DRY_RUN" = 1 ]; then
   info "would run: ${BUN_ENV[*]:-} $BUN_CMD install"
 else
-  "${BUN_ENV[@]}" "$BUN_CMD" install || die "bun install failed"
+  # bash 3.2 (macOS) treats an empty array under `set -u` as unbound, so expand
+  # only when it has elements.
+  ${BUN_ENV[@]+"${BUN_ENV[@]}"} "$BUN_CMD" install || die "bun install failed"
   ok "dependencies installed"
 fi
 

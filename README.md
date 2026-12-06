@@ -95,6 +95,10 @@ bun run install:all              # both
 <cmd> open <id>       # open/select a tab for a session id
 <cmd> new [dir]       # start a new session tab (default: cwd)
 <cmd> close <tab|id>  # close a tab (does NOT delete the session)
+<cmd> rename <id> [title]
+                      # print a session's title, or set it through the agent's
+                      # own rename (Claude Code: same title as /rename, so it
+                      # shows up in Claude's session picker too)
 <cmd> hide <id...>    # recycle: hidden from listings, reversible
 <cmd> unhide <id...>  # take session(s) back out of the recycle bin
 <cmd> bin             # list the recycle bin

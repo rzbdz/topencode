@@ -12,7 +12,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type { AgentSession } from "../../types.ts";
 import { readHead, readTail, statSafe, type FileStat } from "../../fileutil.ts";
 
@@ -71,12 +71,14 @@ export interface SessionMeta {
 }
 
 /**
- * Intermediate scan state. A title has two candidate sources that sit at
- * different places in a transcript — the generated `ai-title` line and the raw
- * text of the last prompt — so both are collected and ranked once the scan
- * finishes, instead of whichever happens to come last in the file winning.
+ * Intermediate scan state. A title has three candidate sources that sit at
+ * different places in a transcript — the user-set `custom-title` (/rename), the
+ * generated `ai-title` line, and the raw text of the last prompt — so all are
+ * collected and ranked once the scan finishes, instead of whichever happens to
+ * come last in the file winning.
  */
 interface Scan {
+  customTitle: string | null;
   aiTitle: string | null;
   lastPrompt: string | null;
   cwd: string | null;
@@ -86,6 +88,7 @@ interface Scan {
 }
 
 const EMPTY_SCAN: Scan = {
+  customTitle: null,
   aiTitle: null,
   lastPrompt: null,
   cwd: null,
@@ -118,6 +121,12 @@ function scanLines(lines: string[], s: Scan, fromEnd: boolean): void {
       else s.firstTs ??= t;
     }
     const type = row.type;
+    // /rename writes this; it is the one title the user actually chose, so it
+    // outranks everything the agent or the transcript derived on its own.
+    if (type === "custom-title" && typeof row.customTitle === "string") {
+      const v = row.customTitle.trim();
+      if (v) s.customTitle ??= v;
+    }
     if (type === "ai-title" && typeof row.aiTitle === "string") {
       const v = row.aiTitle.trim();
       if (v) s.aiTitle ??= v;
@@ -158,13 +167,17 @@ export async function readMeta(
   // A session created but never prompted holds only a header line, so the tail
   // can be entirely empty of cwd, title and timestamps. The head can also hold
   // the only ai-title when a long transcript has scrolled past the tail window.
-  if (s.cwd === null || s.firstTs === null || !(s.aiTitle ?? s.lastPrompt)) {
+  if (
+    s.cwd === null ||
+    s.firstTs === null ||
+    !(s.customTitle ?? s.aiTitle ?? s.lastPrompt)
+  ) {
     const head = await readHead(path, HEAD_BYTES);
     scanLines(head.split("\n"), s, false);
   }
 
   const meta: SessionMeta = {
-    title: s.aiTitle ?? s.lastPrompt ?? "",
+    title: s.customTitle ?? s.aiTitle ?? s.lastPrompt ?? "",
     cwd: s.cwd,
     lastTs: s.lastTs ?? s.firstTs,
     lastRole: s.lastRole,
@@ -275,9 +288,68 @@ export function siblingDirOf(jsonlPath: string): string {
   return jsonlPath.slice(0, -".jsonl".length);
 }
 
+/** The slug of the project directory a session lives in, from its path. */
+function dirSlugOf(sessionId: string): string | null {
+  const path = findSessionFile(sessionId);
+  if (!path) return null;
+  const parts = path.split("/");
+  return parts.length >= 2 ? parts[parts.length - 2] : null;
+}
+
 export async function sessionTitle(sessionId: string): Promise<string | null> {
   const hit = await findSession(sessionId);
   return hit && hit.title ? hit.title : null;
+}
+
+/**
+ * Rename through Claude Code itself: `-n` writes the same `custom-title` line
+ * `/rename` does, so the title also shows up in Claude's own session picker.
+ *
+ * The empty prompt is deliberate — it is the only way to name a session without
+ * starting a turn, so no model request is made. Claude then errors out looking
+ * for a deferred tool marker; it has already appended the title by then, so the
+ * exit code is not the signal. The transcript is re-read instead.
+ */
+export async function renameSession(
+  sessionId: string,
+  title: string,
+  bin: string,
+  directory?: string,
+): Promise<void> {
+  const clean = title.trim().replace(/\s+/g, " ");
+  if (!clean) throw new Error("a title is required");
+
+  // Claude Code keys its store on the process cwd, so resume must run from the
+  // session's own directory. A deleted directory (or an unresolvable slug) is
+  // not fatal for a rename and silently yields no line, so fall back to the
+  // project map and finally to the current directory.
+  const cwd =
+    directory && existsSync(directory)
+      ? directory
+      : (projectPaths().get(dirSlugOf(sessionId) ?? "") ?? process.cwd());
+
+  const proc = Bun.spawn(
+    [bin, "-p", "--resume", sessionId, "-n", clean, ""],
+    {
+      cwd,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    },
+  );
+  const timer = setTimeout(() => proc.kill(), 30_000);
+  await proc.exited;
+  clearTimeout(timer);
+
+  // The title line is appended before anything else in the run, so a fresh
+  // scan of the transcript is the authoritative check.
+  const path = findSessionFile(sessionId);
+  if (!path) throw new Error(`no transcript on disk for ${sessionId}`);
+  metaCache.delete(path);
+  const hit = await findSession(sessionId);
+  if (!hit || hit.title !== clean) {
+    throw new Error(`Claude Code did not record the title "${clean}"`);
+  }
 }
 
 export async function newestUnclaimedSession(
